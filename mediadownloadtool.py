@@ -20,7 +20,7 @@ import threading
 import queue
 import traceback
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 RELEASES_URL = "https://github.com/QuentinIII/mediadownloadtool/releases/latest"
 FROZEN = getattr(sys, "frozen", False)          # True dans l'exe PyInstaller
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -299,13 +299,12 @@ class QLogger:
         self.q = q
 
     def debug(self, msg):
-        if msg.startswith("[debug]"):
-            return
-        if "[ExtractAudio]" in msg or "[download] Destination" in msg:
+        # yt-dlp envoie ici tous ses messages normaux (analyse, téléchargement, conversion)
+        msg = msg.strip()
+        if msg and not msg.startswith("[debug]"):
             self.q.put(("log", msg))
 
-    def info(self, msg):
-        pass
+    info = debug
 
     def warning(self, msg):
         self.q.put(("log", "⚠ " + msg))
@@ -319,8 +318,6 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"Media Download Tool {APP_VERSION} — MP3 / MP4")
-        self.geometry("760x580")
-        self.minsize(560, 420)
         self.q = queue.Queue()
         self.worker = None
         self.cancel = threading.Event()
@@ -336,6 +333,12 @@ class App(tk.Tk):
         self.cover = tk.BooleanVar(value=True)
 
         self._build_ui()
+        # taille calculée sur le contenu : sinon le log disparaît quand Windows agrandit l'affichage
+        self.update_idletasks()
+        w = min(max(760, self.winfo_reqwidth()), self.winfo_screenwidth() - 40)
+        h = min(max(580, self.winfo_reqheight()), self.winfo_screenheight() - 100)
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(560, w), min(h, self.winfo_reqheight() - self.log.winfo_reqheight() + 90))
         self.after(100, self._poll)
 
     # ---------- UI
@@ -445,6 +448,18 @@ class App(tk.Tk):
         self.btn_go.configure(state="disabled" if busy else "normal")
         self.btn_stop.configure(state="normal" if busy else "disabled")
 
+    def _waiting(self, msg):
+        """Barre animée pour les étapes sans pourcentage."""
+        self.status.set(msg)
+        self.bar.configure(mode="indeterminate")
+        self.bar.start(15)
+
+    def _progress(self, pct, msg):
+        self.bar.stop()
+        self.bar.configure(mode="determinate")
+        self.bar["value"] = pct
+        self.status.set(msg)
+
     # ---------- actions
     def start(self):
         urls = [u.strip() for u in self.urls.get("1.0", "end").splitlines() if u.strip()]
@@ -460,8 +475,9 @@ class App(tk.Tk):
             return
         self.cancel.clear()
         self._set_busy(True)
-        self.bar["value"] = 0
-        self.worker = threading.Thread(target=self._run, args=(urls, out), daemon=True)
+        self._waiting("Analyse du lien…")
+        # les réglages se lisent ici : Tk n'aime pas être appelé depuis un autre thread
+        self.worker = threading.Thread(target=self._run, args=(urls, self._opts(out)), daemon=True)
         self.worker.start()
 
     def stop(self):
@@ -504,8 +520,7 @@ class App(tk.Tk):
             name = os.path.basename(d.get("filename", ""))
             self.q.put(("progress", pct, f"Téléchargement {pct:5.1f}%  –  {name[:70]}"))
         elif d["status"] == "finished":
-            msg = "Conversion en MP3…" if self.mode.get() == "MP3" else "Fusion vidéo + audio…"
-            self.q.put(("progress", 100, msg))
+            self.q.put(("waiting", "Conversion en cours…"))
 
     def _pp_hook(self, d):
         if d.get("status") == "finished" and d.get("postprocessor") == "MoveFiles":
@@ -564,14 +579,15 @@ class App(tk.Tk):
                                               "format": "jpg", "when": "before_dl"})
         return opts
 
-    def _run(self, urls, out):
+    def _run(self, urls, opts):
         ok_count = 0
         try:
-            with yt_dlp.YoutubeDL(self._opts(out)) as ydl:
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 for i, url in enumerate(urls, 1):
                     if self.cancel.is_set():
                         break
                     self.q.put(("log", f"[{i}/{len(urls)}] {url}"))
+                    self.q.put(("waiting", "Analyse du lien…"))
                     try:
                         rc = ydl.download([url])
                         if rc == 0:
@@ -589,26 +605,74 @@ class App(tk.Tk):
     def _poll(self):
         try:
             while True:
-                item = self.q.get_nowait()
-                kind = item[0]
-                if kind == "log":
-                    self._log(item[1])
-                elif kind == "progress":
-                    self.bar["value"] = item[1]
-                    self.status.set(item[2])
-                elif kind == "done":
-                    ok, total = item[1], item[2]
-                    self.status.set(f"Terminé : {ok}/{total} lien(s) sans erreur.")
-                    self.bar["value"] = 100
-                    self._set_busy(False)
-                    if ok < total:
-                        self._log("Astuce : si YouTube bloque, clique « Mettre à jour yt-dlp » puis relance l'appli.")
+                self._handle(*self.q.get_nowait())
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        except Exception:       # une erreur d'affichage ne doit pas figer toute l'interface
+            traceback.print_exc()
+        finally:
+            self.after(100, self._poll)
+
+    def _handle(self, kind, *args):
+        if kind == "log":
+            self._log(args[0])
+        elif kind == "waiting":
+            self._waiting(args[0])
+        elif kind == "progress":
+            self._progress(*args)
+        elif kind == "done":
+            ok, total = args
+            self._set_busy(False)
+            self._progress(100, f"Terminé : {ok}/{total} lien(s) sans erreur.")
+            if ok < total:
+                self._log("Astuce : si YouTube bloque, clique « Mettre à jour yt-dlp » puis relance l'appli.")
+
+
+def uitest(out_file):
+    """Clique sur « Télécharger » avec un fichier local et vérifie le log (utilisé par la CI)."""
+    import functools
+    import http.server
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        subprocess.run([FFMPEG_PATH, "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2",
+                        os.path.join(tmp, "clip.m4a")], check=True, timeout=60)
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):       # pas de stderr dans l'exe fenêtré
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=tmp))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        out = os.path.join(tmp, "out")
+        app = App()
+        app.out_dir.set(out)
+        app.cover.set(False)
+        app.urls.insert("1.0", f"http://127.0.0.1:{srv.server_port}/clip.m4a")
+        app.after(300, app.btn_go.invoke)
+        deadline = time.time() + 60
+
+        def check():
+            if app.status.get().startswith("Terminé") or time.time() > deadline:
+                app.quit()
+            else:
+                app.after(100, check)
+        app.after(500, check)
+        app.mainloop()
+        res = {"log": app.log.get("1.0", "end").splitlines(), "status": app.status.get(),
+               "log_height": app.log.winfo_height(),
+               "files": os.listdir(out) if os.path.isdir(out) else []}
+        app.destroy()
+        srv.shutdown()
+    log = "\n".join(res["log"])
+    res["ok"] = (res["files"] == ["clip.mp3"] and res["log_height"] >= 80
+                 and all(x in log for x in ("[generic]", "[download]", "[ExtractAudio]", "✔ clip.mp3")))
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(res, f, indent=2, ensure_ascii=False)
+    sys.exit(0 if res["ok"] else 1)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--uitest":
+        uitest(sys.argv[2])
     try:
         App().mainloop()
     except Exception:

@@ -52,6 +52,13 @@ jobs:
           Get-Content selftest.json
           if ($p.ExitCode -ne 0) { throw "Selftest failed (exit $($p.ExitCode))" }
 
+      - name: Test a download through the UI
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\mediadownloadtool.exe -ArgumentList '--uitest','uitest.json' -Wait -PassThru
+          Get-Content uitest.json
+          if ($p.ExitCode -ne 0) { throw "UI test failed (exit $($p.ExitCode))" }
+
       - name: Test the in-app yt-dlp update
         shell: pwsh
         run: |
