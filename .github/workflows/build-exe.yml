@@ -52,6 +52,17 @@ jobs:
           Get-Content selftest.json
           if ($p.ExitCode -ne 0) { throw "Selftest failed (exit $($p.ExitCode))" }
 
+      - name: Test the in-app yt-dlp update
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\mediadownloadtool.exe -ArgumentList '--update-ytdlp','update.json' -Wait -PassThru
+          Get-Content update.json
+          if ($p.ExitCode -ne 0) { throw "Update failed (exit $($p.ExitCode))" }
+          $p = Start-Process -FilePath dist\mediadownloadtool.exe -ArgumentList '--selftest','selftest2.json' -Wait -PassThru
+          Get-Content selftest2.json
+          if ($p.ExitCode -ne 0) { throw "Selftest failed after update (exit $($p.ExitCode))" }
+          if (-not (Get-Content selftest2.json -Raw | ConvertFrom-Json).yt_dlp_dir) { throw "Updated yt-dlp was not used" }
+
       - name: Rename
         shell: pwsh
         run: |

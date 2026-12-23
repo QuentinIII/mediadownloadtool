@@ -24,7 +24,8 @@ Petite appli graphique (Python + Tkinter) basée sur [yt-dlp](https://github.com
 
 > Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » (exe non signé) → **Informations complémentaires** → **Exécuter quand même**.
 > Le premier démarrage prend quelques secondes (l'exe se décompresse).
-> Si YouTube casse un jour, télécharger la dernière release (le bouton « Mettre à jour » ouvre la page).
+> Si YouTube casse un jour : bouton **Mettre à jour yt-dlp**, puis relancer l'appli. La nouvelle version est téléchargée depuis PyPI dans `%LOCALAPPDATA%\mediadownloadtool` (supprimer ce dossier pour revenir à la version de l'exe).
+> L'exe **v1.0.0** ne sait pas se mettre à jour : télécharger la dernière release.
 
 ## Installation depuis le code source
 
@@ -54,7 +55,7 @@ Au-delà de 1080p, YouTube encode quasiment tout en **AV1** ou **VP9**. Le `.mp4
 
 | Problème | Solution |
 |---|---|
-| Une vidéo YouTube échoue / « Sign in to confirm » / formats manquants | Bouton **Mettre à jour yt-dlp**, puis relancer l'appli |
+| Une vidéo YouTube échoue / « Signature solving failed » / `HTTP Error 403` / formats manquants | Bouton **Mettre à jour yt-dlp**, puis relancer l'appli |
 | `Deno : ABSENT` dans le log | `pip install -U deno` puis relancer |
 | `No module named tkinter` (Linux) | `sudo apt install python3-tk` |
 | Le `.bat` se ferme tout de suite | Python n'est pas dans le PATH → réinstaller Python en cochant « Add Python to PATH » |
