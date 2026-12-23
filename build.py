@@ -13,6 +13,7 @@ import subprocess
 
 import deno
 import imageio_ffmpeg
+import yt_dlp.version
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WIN = sys.platform.startswith("win")
@@ -32,12 +33,18 @@ for src, name in ((ffmpeg_src, "ffmpeg"), (deno_src, "deno")):
     shutil.copy2(src, dst)
     print(f"{name}: {src} -> {dst}")
 
+# lu au démarrage pour savoir si la version téléchargée par l'utilisateur est plus récente
+version_file = os.path.join(stage, "ytdlp_version.txt")
+with open(version_file, "w", encoding="utf-8") as f:
+    f.write(yt_dlp.version.__version__)
+
 cmd = [
     sys.executable, "-m", "PyInstaller",
     "--noconfirm", "--clean", "--onefile", "--windowed",
     "--name", "mediadownloadtool",
     "--add-binary", f"{os.path.join(stage, 'ffmpeg' + EXT)}{SEP}bin",
     "--add-binary", f"{os.path.join(stage, 'deno' + EXT)}{SEP}bin",
+    "--add-data", f"{version_file}{SEP}bin",
     "--collect-all", "yt_dlp_ejs",
     "--collect-submodules", "yt_dlp",
     "--hidden-import", "mutagen",

@@ -8,13 +8,19 @@ Usage perso uniquement : ne télécharge que du contenu que tu as le droit de r�
 """
 import os
 import sys
+import re
 import json
+import importlib
+import shutil
+import hashlib
+import tempfile
+import time
 import subprocess
 import threading
 import queue
 import traceback
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 RELEASES_URL = "https://github.com/QuentinIII/mediadownloadtool/releases/latest"
 FROZEN = getattr(sys, "frozen", False)          # True dans l'exe PyInstaller
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +47,6 @@ def pip_install(*pkgs, upgrade=True):
 
 
 def ensure_deps():
-    import importlib
     missing = []
     for mod, pkg in DEPS:
         try:
@@ -64,6 +69,65 @@ def ensure_deps():
 
 if not FROZEN:          # l'exe embarque déjà tout
     ensure_deps()
+
+
+# ------------------------------------------------- mise à jour de yt-dlp (exe)
+# L'exe est figé, mais yt-dlp et yt-dlp-ejs sont en Python pur : on installe les
+# versions récentes dans un dossier utilisateur, prioritaire sur celles embarquées.
+def _ytdlp_root():
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "mediadownloadtool", "yt-dlp")
+
+
+def _ver(v):
+    return tuple(int(x) for x in v.split(".")) if re.fullmatch(r"\d+(\.\d+)+", v) else ()
+
+
+def _try_ytdlp_dir(path):
+    sys.path.insert(0, path)
+    try:
+        import yt_dlp
+        import yt_dlp_ejs  # noqa: F401
+        return os.path.realpath(yt_dlp.__file__).startswith(os.path.realpath(path) + os.sep)
+    except Exception:
+        return False
+
+
+def activate_ytdlp():
+    """Charge la version mise à jour si elle est au moins aussi récente que celle de l'exe."""
+    root = _ytdlp_root()
+    try:
+        with open(os.path.join(BUNDLE_DIR, "bin", "ytdlp_version.txt"), encoding="utf-8") as f:
+            bundled = _ver(f.read().strip())
+        found = sorted((d for d in os.listdir(root) if _ver(d)), key=_ver, reverse=True)
+    except OSError:
+        return None
+    active = None
+    for name in found:
+        path = os.path.join(root, name)
+        if active is None and _ver(name) >= bundled:
+            if _try_ytdlp_dir(path):
+                active = path
+                continue
+            # inutilisable : on revient à la version précédente ou embarquée
+            sys.path.remove(path)
+            for mod in [m for m in sys.modules if m.split(".")[0] in ("yt_dlp", "yt_dlp_ejs")]:
+                del sys.modules[mod]
+        shutil.rmtree(path, ignore_errors=True)
+    return active
+
+
+YTDLP_DIR = None        # dossier de la version mise à jour, None = version embarquée
+if FROZEN:
+    if sys.argv[1:2] == ["--selftest"] and len(sys.argv) >= 4:
+        YTDLP_DIR = sys.argv[3]     # teste une mise à jour avant de l'activer
+        if not _try_ytdlp_dir(YTDLP_DIR):
+            sys.exit(1)
+    else:
+        YTDLP_DIR = activate_ytdlp()
 
 import yt_dlp
 
@@ -100,13 +164,88 @@ FFMPEG_PATH = find_ffmpeg()
 DENO_PATH = find_deno()
 
 
+def _http_get(url):
+    import ssl
+    import urllib.request
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    req = urllib.request.Request(url, headers={"User-Agent": "mediadownloadtool"})
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+        return r.read()
+
+
+def _pypi(path):
+    return json.loads(_http_get(f"https://pypi.org/pypi/{path}/json"))
+
+
+def _install_wheel(meta, dest):
+    """Télécharge le wheel, vérifie son SHA-256 puis l'extrait."""
+    import io
+    import zipfile
+    wheel = next(u for u in meta["urls"] if u["filename"].endswith("-py3-none-any.whl"))
+    data = _http_get(wheel["url"])
+    if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+        raise RuntimeError(f"somme de contrôle invalide pour {wheel['filename']}")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        z.extractall(dest)
+
+
+def update_frozen_ytdlp(force=False):
+    """Installe le dernier yt-dlp pour l'exe. Renvoie sa version, ou None si déjà à jour."""
+    meta = _pypi("yt-dlp")
+    latest = meta["info"]["version"]
+    if not _ver(latest):
+        raise RuntimeError(f"version inattendue : {latest}")
+    if not force and _ver(latest) <= _ver(yt_dlp.version.__version__):
+        return None
+    root = _ytdlp_root()
+    target = os.path.join(root, latest)
+    if os.path.isdir(target):       # déjà installé, l'appli n'a pas encore été relancée
+        return latest
+    need = re.search(r">=\s*(\d+(?:\.\d+)+)", meta["info"].get("requires_python") or "")
+    if need and sys.version_info[:3] < _ver(need.group(1)):
+        raise RuntimeError(f"yt-dlp {latest} exige Python {need.group(1)}+, il faut un exe plus récent")
+    # yt-dlp n'accepte que la version de yt-dlp-ejs qu'il épingle
+    ejs = next(m.group(1) for m in (re.match(r"yt-dlp-ejs==([\d.]+)", r)
+                                    for r in meta["info"]["requires_dist"]) if m)
+    os.makedirs(root, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="tmp-", dir=root)
+    try:
+        new = os.path.join(tmp, "lib")
+        _install_wheel(meta, new)
+        _install_wheel(_pypi(f"yt-dlp-ejs/{ejs}"), new)
+        # l'exe se relance en autotest avec la nouvelle version avant de l'activer
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        rc = subprocess.run([sys.executable, "--selftest", os.path.join(tmp, "selftest.json"), new],
+                            env=env, timeout=300).returncode
+        if rc != 0:
+            raise RuntimeError(f"yt-dlp {latest} ne fonctionne pas avec cet exe (autotest : {rc})")
+        for attempt in range(10):
+            try:
+                os.rename(new, target)
+                break
+            except PermissionError:     # antivirus Windows qui analyse encore les fichiers
+                if attempt == 9:
+                    raise
+                time.sleep(1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return latest
+
+
 def selftest(out_file):
     """Vérifie que tout est bien embarqué (utilisé par la CI sur l'exe)."""
-    res = {"app": APP_VERSION, "frozen": FROZEN, "yt_dlp": yt_dlp.version.__version__}
+    res = {"app": APP_VERSION, "frozen": FROZEN, "yt_dlp": yt_dlp.version.__version__,
+           "yt_dlp_dir": YTDLP_DIR}
     ok = True
     for key, path, arg in (("ffmpeg", FFMPEG_PATH, "-version"), ("deno", DENO_PATH, "--version")):
         try:
-            out = subprocess.run([path, arg], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([path, arg], capture_output=True, text=True, timeout=60,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             res[key] = out.stdout.splitlines()[0] if out.returncode == 0 else f"rc={out.returncode}"
             ok &= out.returncode == 0
         except Exception as e:
@@ -120,6 +259,7 @@ def selftest(out_file):
         ok = False
     try:
         with yt_dlp.YoutubeDL({"quiet": True, "js_runtimes": {"deno": {"path": DENO_PATH}}}) as y:
+            importlib.import_module("yt_dlp.extractor.youtube")    # chargé à la demande sinon
             res["extractors"] = len(list(yt_dlp.extractor.gen_extractor_classes()))
             ok &= res["extractors"] > 100
     except Exception as e:
@@ -140,9 +280,17 @@ def selftest(out_file):
 if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
     selftest(sys.argv[2])
 
+if FROZEN and len(sys.argv) >= 3 and sys.argv[1] == "--update-ytdlp":    # utilisé par la CI
+    try:
+        res = {"ok": True, "yt_dlp": update_frozen_ytdlp(force=True)}
+    except Exception:
+        res = {"ok": False, "error": traceback.format_exc()}
+    with open(sys.argv[2], "w", encoding="utf-8") as f:
+        json.dump(res, f, indent=2, ensure_ascii=False)
+    sys.exit(0 if res["ok"] else 1)
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import webbrowser
 
 
 # ---------------------------------------------------------------- logger yt-dlp
@@ -176,6 +324,7 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.worker = None
         self.cancel = threading.Event()
+        self.updating = False
 
         default_dir = os.path.join(os.path.expanduser("~"), "Downloads", "YouTube")
         self.out_dir = tk.StringVar(value=default_dir)
@@ -320,19 +469,28 @@ class App(tk.Tk):
         self.status.set("Arrêt demandé…")
 
     def update_ytdlp(self):
-        if FROZEN:
-            self._log("Version .exe : télécharge la dernière release (yt-dlp à jour) :")
-            self._log(RELEASES_URL)
-            webbrowser.open(RELEASES_URL)
+        if self.updating:
             return
+        self.updating = True
 
         def job():
-            self.q.put(("log", "Mise à jour de yt-dlp, ejs et Deno…"))
             try:
-                pip_install("yt-dlp[default]", "yt-dlp-ejs", "deno")
+                if FROZEN:
+                    self.q.put(("log", "Mise à jour de yt-dlp… (moins d'une minute en général)"))
+                    version = update_frozen_ytdlp()
+                    if version is None:
+                        self.q.put(("log", f"✔ yt-dlp {yt_dlp.version.__version__} est déjà la dernière version."))
+                        return
+                else:
+                    self.q.put(("log", "Mise à jour de yt-dlp, ejs et Deno…"))
+                    pip_install("yt-dlp[default]", "yt-dlp-ejs", "deno")
                 self.q.put(("log", "✔ Mis à jour. Relance l'appli pour utiliser la nouvelle version."))
             except Exception as e:
                 self.q.put(("log", f"✖ Échec mise à jour : {e}"))
+                if FROZEN:
+                    self.q.put(("log", f"Sinon, télécharge la dernière release : {RELEASES_URL}"))
+            finally:
+                self.updating = False
         threading.Thread(target=job, daemon=True).start()
 
     # ---------- téléchargement (thread)
@@ -444,7 +602,7 @@ class App(tk.Tk):
                     self.bar["value"] = 100
                     self._set_busy(False)
                     if ok < total:
-                        self._log("Astuce : si YouTube bloque, clique « Mettre à jour yt-dlp » puis relance.")
+                        self._log("Astuce : si YouTube bloque, clique « Mettre à jour yt-dlp » puis relance l'appli.")
         except queue.Empty:
             pass
         self.after(100, self._poll)
